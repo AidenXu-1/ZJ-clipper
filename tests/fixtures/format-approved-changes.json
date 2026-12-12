@@ -1,0 +1,46 @@
+{
+  "release": "4.2.1",
+  "approvedOn": "2026-12-02",
+  "approval": "用户已验收修复效果并批准覆盖，原始格式样本及旧文件指纹保留。",
+  "files": {
+    "utils/extract-core.ts": {
+      "previousSHA256": "9e0f9065e57c62df8cb72be359243612c2f724eefd26a4737836a39b70e718bb",
+      "approvedSHA256": "e6e08c36c7ce07c7c7f147ffb99d763866527b9319268869f3e13b0694ffd825",
+      "reason": "已实测并获用户批准的图注对应和提示框标题修复"
+    },
+    "utils/extractors/feishu.ts": {
+      "previousSHA256": "76e4f99beee1aebcc8c9e1bc0ea5ca59a4d83fefd4508325c83552ea0e3da239",
+      "approvedSHA256": "420898e2fc8107280bf47ee15653d2ff9c3a00d2008b287625eaffaaecda55ec",
+      "reason": "同一停留位置只抓一次表格外框，提取退出时恢复原滚动位置；已验收的格式比对样本和期望结果保留。",
+      "verifiedOn": "2026-12-12",
+      "approvalHistory": [
+        {
+          "date": "2026-12-02",
+          "sha256": "cda124efbf64c4657201dacfefbf0ec19fb702ea1c924dca13fe6bc4456ed8bd",
+          "reason": "已实测并获用户批准的图注对应和提示框标题修复"
+        },
+        {
+          "date": "2026-12-10",
+          "sha256": "e60d8dea206c009d07f73c2dfa7193d3b2cd55f63e61b9f32b1821487a8724cf",
+          "reason": "完整提取时识别同一普通图片块的失效临时图层，保留可用原图、已有图注和已验收的排版。"
+        },
+        {
+          "date": "2026-12-10",
+          "sha256": "2d0e30f98d66328eb9c340ef0e6de5c41e660be18460d860dfec78fe5416a5c7",
+          "reason": "仅对已绘制且无遮挡的飞书 Timeline 识别残留 loading 外壳。实页逐项对照四个节点，后续漏斗画板独立保留。"
+        },
+        {
+          "date": "2026-12-11",
+          "sha256": "8bc6f1a72643afd5f4c268bee1dfc4a385e07112a2208f2e9e366b592b114f60",
+          "reason": "独立副本已复测飞书长表的十二行文字、九张原位图片、合并位置和离线显示，用户批准同步本机安装文件。"
+        }
+      ]
+    },
+    "entrypoints/content.ts": {
+      "previousSHA256": "33809a59b314d74c0f0c9de6142d52d13e3fe5e7aef10758aa1d3c9b1c07d8dd",
+      "approvedSHA256": "b6ecaa42f4fe995b771015dd40bd1e724e55cf78c143468e19565e6fe82256ed",
+      "reason": "表内临时网址沿用现有图片读取流程，普通正文与已验收的输出样本逐字节一致。用户批准同步本机版本。",
+      "approvedOn": "2026-12-11"
+    }
+  }
+}

@@ -2,6 +2,7 @@
 //  · 注册消息监听（剪藏/高亮/诊断）
 //  · 抓取交给站点适配器注册表（utils/extractors）：对应平台用对应的活，互不串扰
 //  · 高亮器 UI（划词浮动按钮 + Option 点击移除）与诊断保留在此
+import { feishuTableImages } from '@/utils/feishu-table-images';
 import { ExtractedPage, ExtractResponse } from '@/utils/types';
 import {
   Highlight,
@@ -271,6 +272,9 @@ async function resolveInlineBlobImages(page: ExtractedPage): Promise<void> {
   let m: RegExpExecArray | null;
   BLOB_IMG_RE.lastIndex = 0;
   while ((m = BLOB_IMG_RE.exec(page.contentMarkdown))) urls.add(m[1]);
+  for (const { url } of feishuTableImages(page.contentMarkdown)) {
+    if (url.startsWith('blob:')) urls.add(url);
+  }
   if (!urls.size) return;
   const out: Array<{ url: string; base64: string; mime: string }> = [];
   for (const url of Array.from(urls).slice(0, 40)) {

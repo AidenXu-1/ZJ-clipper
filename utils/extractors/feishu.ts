@@ -2,6 +2,8 @@
 //  Defuddle 自动定位会选到 body（混入评论/点赞/导航），故强制指定正文容器并过滤噪声行。
 // 注：本模块会被打进 content.js，受 ASCII 约束 —— 中文只可出现在字符串/Set 中，禁止进正则字面量。
 import { CaptureVisibleTabResponse, ExtractedPage } from '@/utils/types';
+import { FeishuTableCapture, feishuTableOwner } from './feishu-table-capture';
+import { FEISHU_TABLE_IMAGE_ATTRIBUTE } from '@/utils/feishu-table-images';
 import {
   ExtractContext,
   SiteExtractor,
@@ -209,7 +211,7 @@ function feishuElementHref(el: HTMLElement): string {
   return '';
 }
 
-function feishuInlineHtml(node: Node): string {
+function feishuInlineHtml(node: Node, renderImage?: (image: Element) => string): string {
   if (node.nodeType === Node.TEXT_NODE) return htmlEscape(node.textContent || '');
   if (node.nodeType !== Node.ELEMENT_NODE) return '';
 
@@ -218,13 +220,14 @@ function feishuInlineHtml(node: Node): string {
   const tag = el.tagName;
   if (tag === 'BR') return '<br>';
   if (tag === 'IMG') {
+    if (renderImage) return renderImage(el);
     const src = el.getAttribute('data-src') || el.getAttribute('src') || '';
     if (!src) return '';
     const alt = el.getAttribute('alt') || '';
     return `<img src="${htmlEscape(src)}" alt="${htmlEscape(alt)}">`;
   }
 
-  const inner = Array.from(el.childNodes).map(feishuInlineHtml).join('');
+  const inner = Array.from(el.childNodes).map((child) => feishuInlineHtml(child, renderImage)).join('');
   if (!inner.trim()) return '';
 
   const style = (el.getAttribute('style') || '').toLowerCase();
@@ -254,11 +257,31 @@ function feishuInlineHtml(node: Node): string {
 }
 
 function feishuTableCellHtml(cell: Element): string {
-  const lines = outermostElements(Array.from(cell.querySelectorAll('.ace-line')));
-  const parts = lines.length
-    ? lines.map((line) => Array.from(line.childNodes).map(feishuInlineHtml).join('').trim())
-    : [Array.from(cell.childNodes).map(feishuInlineHtml).join('').trim()];
-  return parts.filter(Boolean).join('<br>');
+  const seen = new Map<Element, Set<string>>();
+  const renderImage = (image: Element): string => {
+    const src = image.getAttribute('data-src') || image.getAttribute('data-original') ||
+      image.getAttribute('data-actualsrc') || image.getAttribute('srcset')?.match(/^[^,\s]+/)?.[0] ||
+      image.getAttribute('src') || '';
+    if (!src || /^javascript:/i.test(src)) return '';
+    const block = image.closest('[data-block-type="image"]');
+    if (block && cell.contains(block)) {
+      const key = isFeishuPreview(src) ? new URL(src).searchParams.get('mount_node_token') || src : src;
+      const sources = seen.get(block) || new Set();
+      if (sources.has(key)) return '';
+      sources.add(key);
+      seen.set(block, sources);
+    }
+    const alt = image.getAttribute('alt') || '';
+    const marker = /^(https?:\/\/|blob:)/i.test(src) ? ' ' + FEISHU_TABLE_IMAGE_ATTRIBUTE + '="true"' : '';
+    return '<img src="' + htmlEscape(src) + '" alt="' + htmlEscape(alt) + '"' + marker + '>';
+  };
+  const inline = (node: Node) => feishuInlineHtml(node, renderImage);
+  if (!cell.querySelector('.ace-line')) return Array.from(cell.childNodes).map(inline).join('').trim();
+
+  const blocks = outermostElements(Array.from(cell.querySelectorAll('.ace-line, [data-block-type="image"] img')));
+  return blocks.map((block) => block.tagName === 'IMG'
+    ? renderImage(block) : Array.from(block.childNodes).map(inline).join('').trim()
+  ).filter(Boolean).join('<br>');
 }
 
 const LIST_SELECTOR = '[data-block-type="bullet"], [data-block-type="ordered"], [data-block-type="todo"]';
@@ -300,7 +323,7 @@ function listLineHtml(el: Element): string {
   const lines = Array.from(el.querySelectorAll('.ace-line'));
   const own = lines.find((line) => closestListBlock(line) === el);
   const source = own || meaningfulContent(el);
-  return stripLeadingListMarker(Array.from(source.childNodes).map(feishuInlineHtml).join('').trim());
+  return stripLeadingListMarker(Array.from(source.childNodes).map((node) => feishuInlineHtml(node)).join('').trim());
 }
 
 function directChildListBlocks(el: Element): HTMLElement[] {
@@ -449,12 +472,24 @@ function appendSemanticTableRows(
   rows: HTMLTableRowElement[],
   header: boolean,
 ): void {
-  for (const row of rows) {
+  const covered = new Set<string>();
+  for (const [rowIndex, row] of rows.entries()) {
     const outRow = doc.createElement('tr');
-    for (const cell of Array.from(row.children).filter((c) => /^T[HD]$/.test(c.tagName))) {
+    const cells = Array.from(row.children).filter((c) => /^T[HD]$/.test(c.tagName));
+    for (const [column, cell] of cells.entries()) {
+      const hidden = cell.hasAttribute('hidden') || (cell as HTMLElement).style.display === 'none';
+      if (hidden && covered.has(rowIndex + ':' + column) &&
+          !stripZeroWidth(cell.textContent || '').trim() && !cell.querySelector('img, video, iframe')) continue;
       const outCell = doc.createElement(header ? 'th' : 'td');
       const rowspan = cell.getAttribute('rowspan');
       const colspan = cell.getAttribute('colspan');
+      const rowsSpanned = Math.min(Math.max(1, parseInt(rowspan || '1', 10) || 1), rows.length - rowIndex);
+      const columnsSpanned = Math.min(Math.max(1, parseInt(colspan || '1', 10) || 1), cells.length - column);
+      for (let dy = 0; dy < rowsSpanned; dy++) {
+        for (let dx = 0; dx < columnsSpanned; dx++) {
+          if (dx || dy) covered.add((rowIndex + dy) + ':' + (column + dx));
+        }
+      }
       if (rowspan && rowspan !== '1') outCell.setAttribute('rowspan', rowspan);
       if (colspan && colspan !== '1') outCell.setAttribute('colspan', colspan);
       outCell.setAttribute(
@@ -464,7 +499,7 @@ function appendSemanticTableRows(
       outCell.innerHTML = feishuTableCellHtml(cell);
       outRow.appendChild(outCell);
     }
-    if (outRow.children.length) dest.appendChild(outRow);
+    if (cells.length) dest.appendChild(outRow);
   }
 }
 
@@ -800,6 +835,111 @@ async function cropVisibleElement(el: HTMLElement, scrollIntoView = true): Promi
 
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   return blob ? URL.createObjectURL(blob) : null;
+}
+
+// Some Feishu apps leave an inactive loading layer in the outer document.
+// Only inspect the displayed iframe and the pixels available on the current tab.
+function readyFeishuAppFrame(block: HTMLElement): HTMLIFrameElement | null {
+  if (document.visibilityState !== 'visible' || !block.isConnected) return null;
+  if (!block.matches('[data-block-type="isv"], .docx-isv-block') || stripZeroWidth(block.textContent || '').trim()) return null;
+  const markers = block.querySelectorAll<HTMLElement>(
+    '[class*="loading" i],[class*="spinner" i],[class*="skeleton" i],[class*="placeholder" i],[aria-busy="true"]',
+  );
+  if (markers.length !== 1 || !markers[0].classList.contains('docx-block-loading-container')) return null;
+  // Only the known wrapper name is incidental. Any other loading marker,
+  // including one added on the same element, keeps the original placeholder.
+  const loadingClass = /loading|spinner|skeleton|placeholder/i;
+  if ([...block.classList].some(cls => loadingClass.test(cls)) ||
+      [...markers[0].classList].some(cls => cls !== 'docx-block-loading-container' && loadingClass.test(cls))) return null;
+  const frames = block.querySelectorAll('iframe');
+  if (frames.length !== 1) return null;
+  const frame = frames[0];
+  if (!markers[0].contains(frame) || frame.hasAttribute('srcdoc') ||
+      frame.closest('[aria-busy="true"],[aria-hidden="true"],[hidden]')) return null;
+  let source: URL;
+  try { source = new URL(frame.getAttribute('src') || ''); } catch { return null; }
+  if (source.origin !== 'https://lf-fb.feishupkg.com' || source.username || source.password ||
+      !source.pathname.startsWith('/obj/larkdeveloper/app/cli_a3d2183c1d98d013/')) return null;
+
+  const rect = frame.getBoundingClientRect();
+  if (rect.width < 40 || rect.height < 40 || rect.left < 0 || rect.top < 0 ||
+      rect.right > window.innerWidth || rect.bottom > window.innerHeight) return null;
+  for (let node: Element | null = frame; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility !== 'visible' ||
+        style.contentVisibility === 'hidden' || Number(style.opacity) === 0) return null;
+  }
+  // A topmost iframe at each sample avoids copying an obscuring dialog or overlay.
+  for (let row = 0; row < 7; row++) {
+    for (let col = 0; col < 9; col++) {
+      const x = rect.left + rect.width * (col + 0.5) / 9;
+      const y = rect.top + rect.height * (row + 0.5) / 7;
+      if (document.elementFromPoint(x, y) !== frame) return null;
+    }
+  }
+  return frame;
+}
+
+// The outer page cannot inspect a cross-origin frame's loading state. Discard
+// uniform fields and small, isolated busy indicators before accepting a crop.
+function feishuAppHasDrawnContent(pixels: Uint8ClampedArray, width: number, height: number): boolean {
+  const palette = new Map<number, number>();
+  for (let i = 0; i < pixels.length; i += 4) {
+    const key = ((pixels[i] >> 4) << 8) | ((pixels[i + 1] >> 4) << 4) | (pixels[i + 2] >> 4);
+    palette.set(key, (palette.get(key) || 0) + 1);
+  }
+  let main = 0, count = 0;
+  for (const [key, value] of palette) if (value > count) { main = key; count = value; }
+  const background = [((main >> 8) & 15) * 16 + 8, ((main >> 4) & 15) * 16 + 8, (main & 15) * 16 + 8];
+  const columns = [0, 0, 0, 0], rows = [0, 0, 0, 0];
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const i = (y * width + x) * 4;
+    if (pixels[i+3] >= 200 && background.some((v, channel) => Math.abs(pixels[i+channel] - v) > 32)) {
+      columns[Math.floor(4 * x / width)]++;
+      rows[Math.floor(4 * y / height)]++;
+    }
+  }
+  const separated = (regions: number[]) =>
+    regions.some((n, i) => n >= 3 && regions.slice(i + 2).some(m => m >= 3));
+  return separated(columns) && separated(rows);
+}
+
+async function captureReadyFeishuApp(block: HTMLElement): Promise<string | null> {
+  const frame = readyFeishuAppFrame(block);
+  if (!frame) return null;
+  const source = frame.src;
+  const initial = frame.getBoundingClientRect();
+  const viewWidth = window.innerWidth, viewHeight = window.innerHeight;
+  let backgrounded = false;
+  const sameCaptureView = () => {
+    if (backgrounded || frame.src !== source || readyFeishuAppFrame(block) !== frame ||
+        window.innerWidth !== viewWidth || window.innerHeight !== viewHeight) return false;
+    const current = frame.getBoundingClientRect();
+    return Math.abs(initial.left - current.left) < 0.5 && Math.abs(initial.top - current.top) < 0.5 &&
+      Math.abs(initial.width - current.width) < 0.5 && Math.abs(initial.height - current.height) < 0.5;
+  };
+  const noteVisibility = () => { if (document.visibilityState !== 'visible') backgrounded = true; };
+  document.addEventListener('visibilitychange', noteVisibility);
+  let url: string | null = null;
+  try {
+    url = await cropVisibleElement(frame, false);
+    if (!url || !sameCaptureView()) return null;
+    const image = await dataUrlImage(url);
+    const canvas = document.createElement('canvas');
+    canvas.width = 64; canvas.height = 32;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const w = image.naturalWidth, h = image.naturalHeight;
+    ctx.drawImage(image, w * 0.03, h * 0.05, w * 0.94, h * 0.9, 0, 0, canvas.width, canvas.height);
+    if (!feishuAppHasDrawnContent(ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height) ||
+        !sameCaptureView()) return null;
+    const accepted = url;
+    url = null;
+    return accepted;
+  } finally {
+    document.removeEventListener('visibilitychange', noteVisibility);
+    if (url) URL.revokeObjectURL(url);
+  }
 }
 
 async function captureFeishuVisualElement(
@@ -1150,6 +1290,126 @@ async function captureScrollableCode(el: HTMLElement): Promise<string> {
   return text.trim() ? normalizeCodeText(text) : feishuCodeText(el);
 }
 
+// Only remove a failed temporary layer when the captured HTML still has the
+// same image block's Feishu preview. Valid alternatives may differ in quality.
+const FEISHU_IMAGE_BLOCK_SELECTOR = '[data-block-type="image"]';
+const EXCLUDED_IMAGE_CONTAINERS = [
+  '[data-block-type="whiteboard"]', '[data-block-type="board"]', '[data-block-type="isv"]',
+  '.docx-whiteboard-block', '.docx-board-block', '.docx-isv-block', 'pre', 'code',
+].join(',');
+const FEISHU_PREVIEW_PATH = /^\/space\/api\/box\/stream\/download\/preview\/[A-Za-z0-9_-]+\/?$/;
+
+function isFeishuPreview(src: string): boolean {
+  try {
+    const url = new URL(src);
+    return url.protocol === 'https:' && /(^|\.)(feishu\.cn|feishu\.net|larksuite\.com|larkoffice\.com)$/.test(url.hostname)
+      && FEISHU_PREVIEW_PATH.test(url.pathname);
+  } catch { return false; }
+}
+
+function feishuImageVariantNodes(block: Element): HTMLImageElement[] | null {
+  if (block.closest(EXCLUDED_IMAGE_CONTAINERS) || block.querySelector('[data-block-type],iframe,video,canvas,audio,picture,source,pre,code,a[href]')) return null;
+  const images = Array.from(block.querySelectorAll('img'));
+  if (!images.length) return null;
+  if (images.length > 1) {
+    const slot = images[0].closest('.image-block-container .img');
+    if (!slot || !images.every(image => slot.contains(image))) return null;
+  }
+  for (const img of images) {
+    if (img.matches('[srcset],[data-src],[data-original],[data-actualsrc]')) return null;
+    const src = img.getAttribute('src') || '';
+    if (!src.startsWith('blob:') && !isFeishuPreview(src)) return null;
+    for (const size of ['width', 'height']) {
+      const number = parseInt(img.getAttribute(size) || '', 10);
+      if (number > 0 && number <= 48) return null;
+    }
+  }
+  return images;
+}
+
+type ProbeFeishuBlob = (url: string, signal: AbortSignal) => Promise<boolean>;
+
+async function isUnavailableFeishuBlob(url: string, signal: AbortSignal): Promise<boolean> {
+  // Foreign object URLs can be inaccessible from this frame even while valid.
+  if (new URL(url).origin !== location.origin) return false;
+  let response: Response | undefined;
+  try {
+    response = await fetch(url, { signal });
+  } catch (error) {
+    if (signal.aborted || !(error instanceof TypeError)) throw error;
+    // Chrome reports a revoked object URL as a fetch TypeError.
+  }
+  if (response) {
+    // A live blob may be very large. Its response suffices to retain it.
+    await response.body?.cancel();
+    if (response.status !== 404 && response.status !== 410) return false;
+  }
+  for (const img of document.images) {
+    if (img.currentSrc !== url && img.getAttribute('src') !== url) continue;
+    if (!img.complete || (img.naturalWidth && img.naturalHeight)) return false;
+  }
+  return true;
+}
+
+async function removeUnavailableFeishuLayers(html: string, unavailable: ProbeFeishuBlob, signal: AbortSignal): Promise<string> {
+  const doc = new DOMParser().parseFromString('<html><body>' + html + '</body></html>', 'text/html');
+  const groups = new Map<string, Element[]>();
+  for (const block of doc.querySelectorAll(FEISHU_IMAGE_BLOCK_SELECTOR)) {
+    const id = block.getAttribute('data-block-id');
+    const record = block.getAttribute('data-record-id');
+    if (!id && !record) continue;
+    const key = id ? 'block:' + id : 'record:' + record;
+    const group = groups.get(key) || [];
+    group.push(block);
+    groups.set(key, group);
+  }
+
+  let changed = false;
+  for (const blocks of groups.values()) {
+    const recordIds = new Set(blocks.map(block => block.getAttribute('data-record-id')).filter(Boolean));
+    if (recordIds.size > 1) continue;
+    const variants = blocks.map(feishuImageVariantNodes);
+    if (variants.some(images => !images)) continue;
+    const images = variants.flatMap(images => images || []);
+    const sources = images.map(image => image.getAttribute('src') || '');
+    const previews = new Set(sources.filter(isFeishuPreview));
+    const temporary = new Set(sources.filter(src => src.startsWith('blob:')));
+    if (previews.size !== 1 || !temporary.size) continue;
+    if (new Set(images.map(img => img.alt || '')).size > 1) continue;
+    if (new Set(blocks.map(block => (block.textContent || '').trim())).size > 1) continue;
+    const results = await Promise.all([...temporary].map(url => unavailable(url, signal)));
+    if (signal.aborted) return html;
+    if (!results.every(Boolean)) continue;
+    for (const image of images) {
+      if (temporary.has(image.getAttribute('src') || '')) image.remove();
+    }
+    changed = true;
+  }
+  return changed ? doc.body.innerHTML : html;
+}
+
+/** Preserve the original HTML if inspection fails or outlasts its time budget. */
+export async function prepareFeishuImageBlocks(
+  html: string,
+  unavailable: ProbeFeishuBlob = isUnavailableFeishuBlob,
+  timeoutMs = 1200,
+): Promise<string> {
+  if (!html.includes('blob:') || !html.includes('/stream/download/preview/')) return html;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timeout = new Promise<string>(resolve =>
+    controller.signal.addEventListener('abort', () => resolve(html), { once: true }),
+  );
+  try {
+    return await Promise.race([removeUnavailableFeishuLayers(html, unavailable, controller.signal), timeout]);
+  } catch {
+    return html;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
 interface FeishuFullCapture {
   html: string;
   boards: FeishuBoardCapture[];
@@ -1232,6 +1492,8 @@ function dedupeCapturedFeishuBlocks(blocks: CapturedFeishuBlock[]): CapturedFeis
 }
 
 function feishuFullSourceElement(el: HTMLElement, root: HTMLElement): HTMLElement {
+  const table = feishuTableOwner(el);
+  if (table && root.contains(table)) return table;
   const isMediaNode =
     /^(IMG|IFRAME|VIDEO|FIGURE)$/.test(el.tagName) ||
     !!el.querySelector('img, iframe, video');
@@ -1309,6 +1571,7 @@ async function captureFeishuFullContentOnce(contentSelector?: string): Promise<F
   const origY = window.scrollY;
   const origTop = getTop();
   const blocks = new Map<string, CapturedFeishuBlock>();
+  const tableCapture = new FeishuTableCapture();
   const boards: FeishuBoardCapture[] = [];
   const codes: FeishuCodeCapture[] = [];
   const seenBoards = new Set<string>();
@@ -1316,10 +1579,17 @@ async function captureFeishuFullContentOnce(contentSelector?: string): Promise<F
 
   const captureBlocks = () => {
     const base = getTop();
+    tableCapture.collect(root);
+    const capturedTables = new Set<HTMLElement>();
     const nodes = root.querySelectorAll<HTMLElement>(FEISHU_FULL_BLOCK_SELECTOR);
     for (const el of Array.from(nodes)) {
       if (el.querySelector(FEISHU_FULL_BLOCK_SELECTOR)) continue;
       const sourceEl = feishuFullSourceElement(el, root);
+      // Every mounted cell points to the same table shell. Capture that shell once per scroll position.
+      if (sourceEl.matches('[data-block-type="table"][data-block-id]')) {
+        if (capturedTables.has(sourceEl)) continue;
+        capturedTables.add(sourceEl);
+      }
       const text = (sourceEl.textContent || '').trim();
       const media =
         /^(IMG|IFRAME|VIDEO)$/.test(sourceEl.tagName)
@@ -1361,13 +1631,17 @@ async function captureFeishuFullContentOnce(contentSelector?: string): Promise<F
     for (const item of candidates) {
       if (!root.contains(item.el)) continue;
       if (item.kind === 'isv' && hasUsableImageSource(item.el)) continue;
-      if (isLikelyLoadingVisualBlock(item.el)) continue;
+      const flaggedLoading = isLikelyLoadingVisualBlock(item.el);
+      if (flaggedLoading && item.kind !== 'isv') continue;
       const recordId = item.el.getAttribute('data-record-id') || '';
       const blockId = item.el.getAttribute('data-block-id') || '';
       const y = visibleElementY(item.el, base);
       const key = recordId || blockId || `${item.kind}:${y}:${stripZeroWidth(item.el.textContent || '').slice(0, 60)}`;
       if (seenBoards.has(key) || boards.length >= 24) continue;
-      const url = await captureFeishuVisualElement(item.el, getTop, setTop, maxTop).catch(() => null);
+      const shot = flaggedLoading
+        ? captureReadyFeishuApp(item.el)
+        : captureFeishuVisualElement(item.el, getTop, setTop, maxTop);
+      const url = await shot.catch(() => null);
       if (!url) continue;
       seenBoards.add(key);
       boards.push({ recordId, blockId, index: boards.length, url, alt: item.alt, kind: item.kind });
@@ -1398,38 +1672,38 @@ async function captureFeishuFullContentOnce(contentSelector?: string): Promise<F
     await captureCodes();
   };
 
-  setTop(0);
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  await captureCurrentScreen();
+  try {
+    setTop(0);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await captureCurrentScreen();
 
-  let guard = 0;
-  let lastTop = -1;
-  while (getTop() < maxTop() - 2 && guard++ < 3000) {
-    setTop(getTop() + viewH * 0.8);
-    await new Promise((resolve) => setTimeout(resolve, 220));
-    await captureCurrentScreen();
-    if (getTop() === lastTop) break;
-    lastTop = getTop();
+    let guard = 0;
+    let lastTop = -1;
+    while (getTop() < maxTop() - 2 && guard++ < 3000) {
+      setTop(getTop() + viewH * 0.8);
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      await captureCurrentScreen();
+      if (getTop() === lastTop) break;
+      lastTop = getTop();
+    }
+    const tailTops = [
+      Math.max(0, maxTop() - viewH * 0.55),
+      Math.max(0, maxTop() - viewH * 0.25),
+      maxTop(),
+    ];
+    for (const top of tailTops) {
+      setTop(top);
+      await new Promise((resolve) => setTimeout(resolve, 280));
+      await captureCurrentScreen();
+    }
+  } finally {
+    setTop(origTop);
+    window.scrollTo(origX, origY);
   }
-  const tailTops = [
-    Math.max(0, maxTop() - viewH * 0.55),
-    Math.max(0, maxTop() - viewH * 0.25),
-    maxTop(),
-  ];
-  for (const top of tailTops) {
-    setTop(top);
-    await new Promise((resolve) => setTimeout(resolve, 280));
-    await captureCurrentScreen();
-  }
-  setTop(origTop);
-  window.scrollTo(origX, origY);
 
   const ordered = dedupeCapturedFeishuBlocks([...blocks.values()].sort((a, b) => a.y - b.y));
-  return {
-    html: ordered.length ? `<div>${ordered.map((b) => b.html).join('\n')}</div>` : '',
-    boards,
-    codes,
-  };
+  const html = ordered.length ? `<div>${ordered.map(b => b.html).join('\n')}</div>` : '';
+  return { html: await prepareFeishuImageBlocks(tableCapture.restore(html)), boards, codes };
 }
 
 /**
@@ -1818,6 +2092,36 @@ function dedupeImagesByGlobalUrl(md: string): string {
   return out.join('\n');
 }
 
+/** 图注按图片自身的名称关联；完整抓取留下的重复说明不能挤错下一张图的图注。 */
+function alignInlineImageCaptions(md: string): string {
+  const lines = md.split('\n');
+  let fence: { marker: string; length: number } | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const marker = lines[i].match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (marker) {
+      if (!fence) fence = { marker: marker[1][0], length: marker[1].length };
+      else if (marker[1][0] === fence.marker && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
+      continue;
+    }
+    if (fence || /^(?: {4}|\t)/.test(lines[i])) continue;
+    const row = lines[i].trim();
+    const imagePattern = /!\[([^\]]*)\]\(([^)\s]+)\)/g;
+    const images = Array.from(row.matchAll(imagePattern));
+    if (images.length < 2 || row.replace(imagePattern, '').trim()) continue;
+    let captionIndex = i + 1;
+    while (captionIndex < lines.length && !lines[captionIndex].trim()) captionIndex++;
+    const captionRow = lines[captionIndex]?.trim() || '';
+    if (!/^(?:\*[^*]+\*\s*)+$/.test(captionRow)) continue;
+    const captions = Array.from(captionRow.matchAll(/\*([^*]+)\*/g), (m) => stripZeroWidth(m[1]).trim());
+    const names = images.map((m) => stripZeroWidth(m[1]).replace(/\|\d+$/, '').trim());
+    // 每张图都必须有明确匹配的说明；数量不足或名称不明确时保留原文，不猜测。
+    if (captions.length < names.length || names.some((name) => !name || !captions.includes(name))) continue;
+    if (captions.length === names.length && captions.every((caption, index) => caption === names[index])) continue;
+    lines[captionIndex] = names.map((name) => `*${name}*`).join('  ');
+  }
+  return lines.join('\n');
+}
+
 function groupInlineImages(md: string): string {
   const lines = md.split('\n');
   const out: string[] = [];
@@ -1871,7 +2175,7 @@ function groupInlineImages(md: string): string {
       i++;
     }
   }
-  return out.join('\n').replace(/\n{3,}/g, '\n\n');
+  return alignInlineImageCaptions(out.join('\n').replace(/\n{3,}/g, '\n\n'));
 }
 
 // 飞书加载中标题占位（真实标题稍后才注入），命中视为"未就绪"

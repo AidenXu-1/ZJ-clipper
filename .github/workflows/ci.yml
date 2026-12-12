@@ -35,6 +35,11 @@ jobs:
       - name: Type check
         run: npm run compile
 
+      - name: Test clipping and saving
+        run: |
+          npm test
+          npm run test:batch1
+
       - name: Build Chrome
         run: npm run build
 

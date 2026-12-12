@@ -1,7 +1,8 @@
 // 兆基clipper —— 后台 service worker：右键菜单 + 打开 obsidian:// URI
+import { installSaveJobs } from '@/utils/save-jobs';
 import { SaveRequest } from '@/utils/types';
 import { sendToTab } from '@/utils/messaging';
-import { isAuthGatedHost } from '@/utils/hosts';
+import { fetchImage } from '@/utils/image-fetch';
 
 const MENU_ID = 'zhaoji-clipper-clip';
 const MENU_HL = 'zhaoji-clipper-highlight';
@@ -31,6 +32,7 @@ function setupMenus() {
 }
 
 export default defineBackground(() => {
+  installSaveJobs(openObsidian);
   chrome.runtime.onInstalled.addListener(setupMenus);
   chrome.runtime.onStartup.addListener(setupMenus);
 
@@ -81,36 +83,6 @@ async function captureVisibleTab(
         ? await chrome.tabs.captureVisibleTab({ format: 'png' })
         : await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
     return dataUrl ? { ok: true, dataUrl } : { ok: false, error: '截图为空' };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
-  }
-}
-
-/** ArrayBuffer → base64（分块，避免大图爆栈） */
-function bufToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let bin = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
-
-/** 跨域下载图片字节（带登录态，可取鉴权图片如飞书） */
-async function fetchImage(
-  url: string,
-): Promise<{ ok: true; base64: string; mime: string } | { ok: false; error: string }> {
-  try {
-    // 仅对需登录的站点（飞书/Lark）带 Cookie；公开图一律不带，最小化 Cookie 暴露面
-    const credentials = isAuthGatedHost(url) ? 'include' : 'omit';
-    const res = await fetch(url, { credentials });
-    if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
-    const mime = res.headers.get('content-type')?.split(';')[0]?.trim() || '';
-    if (!mime.startsWith('image/')) return { ok: false, error: `非图片(${mime})` };
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > 12 * 1024 * 1024) return { ok: false, error: '图片过大(>12MB)' };
-    return { ok: true, base64: bufToBase64(buf), mime };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }

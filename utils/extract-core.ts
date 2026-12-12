@@ -60,7 +60,11 @@ turndown.addRule('zhaojiClipperCallout', {
     // Feishu callouts render their leading emoji as a separate block. Keep it
     // beside the first text line so Obsidian matches the original layout.
     if (lines.length > 1 && /^\p{Extended_Pictographic}\uFE0F?$/u.test(lines[0])) {
-      lines.splice(0, 2, `${lines[0]} ${lines[1]}`);
+      const heading = lines[1].match(/^(#{1,6})\s+(.+)$/);
+      const firstLine = heading
+        ? `${heading[1]} ${lines[0]} ${heading[2]}`
+        : `${lines[0]} ${lines[1]}`;
+      lines.splice(0, 2, firstLine);
     }
     const body = lines.map((line) => `> ${line}`).join('\n');
     return `\n\n> [!note]${body ? `\n${body}` : ''}\n\n`;
