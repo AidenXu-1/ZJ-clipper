@@ -1,6 +1,7 @@
 // 兆基clipper —— 本地图片保存：解析正文图片 → 后台下载 → 存入仓库附件 → 改写为 ![[名]]
+import { feishuTableImages, replaceFeishuTableImages } from './feishu-table-images';
 import { FetchImageResponse } from './types';
-import { RestConfig, putBinary } from './rest';
+import { RestConfig, putImageSafely } from './rest';
 import { safeName } from './filename';
 import { isAuthGatedHost } from './hosts';
 
@@ -65,6 +66,14 @@ export function isUnreferenceable(url: string): boolean {
   return isAuthGatedHost(url);
 }
 
+function relativeImagePath(noteFolder: string, imagePath: string): string {
+  const parent = noteFolder.split('/').filter(Boolean);
+  const target = imagePath.split('/').filter(Boolean);
+  let common = 0;
+  while (common < parent.length && common < target.length && parent[common] === target[common]) common++;
+  return [...parent.slice(common).map(() => '..'), ...target.slice(common).map(encodeURIComponent)].join('/');
+}
+
 // 匹配 https:// 远程图与 blob: 就地图（blob 由内容脚本预解析为 base64 传入）
 const IMG_RE = /!\[([^\]]*)\]\(((?:https?:\/\/|blob:)[^)\s]+)\)/g;
 
@@ -89,30 +98,27 @@ export async function processNoteImages(
   // 仅下载满足该判定的图片；其余原样保留 ![](url)。下载模式不传=全部下载；
   // 引用模式传 isUnreferenceable=只下载飞书/blob 等无法被引用的图。
   urlFilter?: (url: string) => boolean,
+  imageFetcher?: (url: string) => Promise<FetchImageResponse>,
+  noteFolder?: string,
 ): Promise<ImageResult> {
   const folder = (targetFolder || 'attachments').replace(/^\/+|\/+$/g, '');
   // blob: 等后台下不了的图，由内容脚本预解析为 base64 传进来，按 url 查表直接落盘
   const inlineMap = new Map(inlineImages.map((i) => [i.url, i]));
 
-  // 按正文出现顺序收集图片（url + alt），跳过视频嵌入，按 url 去重保留首个 alt
-  const items: Array<{ url: string; alt: string }> = [];
+  // Both forms share one download per URL and keep the order in the note.
   const seen = new Set<string>();
-  let m: RegExpExecArray | null;
   IMG_RE.lastIndex = 0;
-  while ((m = IMG_RE.exec(note))) {
-    const alt = m[1];
-    const url = m[2];
-    if (isVideoEmbed(url) || seen.has(url)) continue;
+  const links = Array.from(note.matchAll(IMG_RE), (match) => ({ index: match.index!, url: match[2], alt: match[1] }));
+  const unique = [...links, ...feishuTableImages(note)].sort((a, b) => a.index - b.index).filter(({ url }) => {
+    if (seen.has(url) || isVideoEmbed(url) || (urlFilter && !urlFilter(url))) return false;
     seen.add(url);
-    if (urlFilter && !urlFilter(url)) continue; // 引用模式：只下载无法被引用的图，其余保留链接
-    items.push({ url, alt });
-  }
-  const unique = items.slice(0, 40);
+    return true;
+  });
   if (!unique.length) return { note, saved: 0, total: 0, lastError: '' };
 
   const base = imageBase(title);
   const pad = unique.length >= 100 ? 3 : 2; // 序号位数随图片数自适应
-  const map = new Map<string, string>(); // url -> 文件名
+  const map = new Map<string, string>(); // url -> saved vault path
   let done = 0;
   let lastError = '';
   for (let i = 0; i < unique.length; i++) {
@@ -130,7 +136,7 @@ export async function processNoteImages(
       base64 = inl.base64;
       mime = inl.mime;
     } else {
-      const resp = (await chrome.runtime.sendMessage({
+      const resp = imageFetcher ? await imageFetcher(url) : (await chrome.runtime.sendMessage({
         type: 'ZHAOJI_CLIPPER_FETCH_IMAGE',
         url,
       })) as FetchImageResponse;
@@ -144,8 +150,8 @@ export async function processNoteImages(
     const seq = String(i + 1).padStart(pad, '0');
     const name = `${base}-${seq}${altFragment(stripAltWidth(alt))}.${mimeExt(mime)}`;
     try {
-      await putBinary(restCfg, `${folder}/${name}`, base64ToBytes(base64), mime);
-      map.set(url, name);
+      const savedPath = await putImageSafely(restCfg, `${folder}/${name}`, base64ToBytes(base64), mime);
+      map.set(url, savedPath);
     } catch (e) {
       lastError = e instanceof Error ? e.message : String(e);
     }
@@ -153,13 +159,18 @@ export async function processNoteImages(
 
   const newNote = map.size
     ? note.replace(IMG_RE, (full, alt, url) => {
-        const name = map.get(url);
-        if (!name) return full;
+        const savedPath = map.get(url);
+        if (!savedPath) return full;
+        const name = savedPath.slice(savedPath.lastIndexOf('/') + 1);
         const w = parseAltWidth(alt); // 并排图保留宽度：![[名|宽]]
         return w ? `![[${name}|${w}]]` : `![[${name}]]`;
       })
     : note;
-  return { note: newNote, saved: map.size, total: unique.length, lastError };
+  const withTableImages = replaceFeishuTableImages(newNote, (url) => {
+    const localPath = map.get(url);
+    return localPath ? relativeImagePath(noteFolder ?? folder, localPath) : undefined;
+  });
+  return { note: withTableImages, saved: map.size, total: unique.length, lastError };
 }
 
 // ===== 飞书图片辅助（预留给未来的文档块写入方案，当前 Markdown 导入链路未接入）=====
@@ -197,7 +208,7 @@ export async function collectGatedImages(
     if (!isUnreferenceable(url)) continue; // 公网图留在正文内联，飞书自行抓取
     items.push({ url, alt });
   }
-  const unique = items.slice(0, 40);
+  const unique = items;
 
   const gotBytes = new Map<string, GatedImage>(); // url -> 字节
   let lastError = '';
@@ -253,7 +264,7 @@ export async function collectAllImages(
     seen.add(url);
     urls.push(url);
   }
-  const unique = urls.slice(0, 40);
+  const unique = urls;
   const out: GatedImage2[] = [];
   let lastError = '';
   for (let i = 0; i < unique.length; i++) {

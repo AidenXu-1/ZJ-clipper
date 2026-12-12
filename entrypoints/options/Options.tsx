@@ -1,4 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Icon } from '../popup/Icon';
+import { ServiceLogo } from '@/components/ServiceLogo';
+import { renderFilename, renderFolderName, todayCompact } from '@/utils/filename';
 import { T } from '@/utils/strings';
 import { loadSettings, saveSettings, newProfileId } from '@/utils/storage';
 import { testRest } from '@/utils/rest';
@@ -17,8 +20,16 @@ import { DEFAULT_SETTINGS, SaveMethod, Settings, VaultProfile } from '@/utils/ty
 
 /** 保存方式简称（仓库折叠头里的小标签） */
 function methodLabel(m: SaveMethod): string {
-  return m === 'rest' ? 'REST' : m === 'feishu' ? '飞书' : '链接';
+  return m === 'rest' ? '本机保存' : m === 'feishu' ? '飞书知识库' : '链接保存';
 }
+
+const SECTIONS = [
+  { id: 'vaults', label: '保存目标', icon: 'folder', title: '保存目标', description: '选择内容保存到哪里，设置连接方式与默认位置。' },
+  { id: 'archive', label: '归档命名', icon: 'file', title: '归档与命名', description: '让每次剪藏的正文与图片，都有清楚的归档位置。' },
+  { id: 'status', label: '学习状态', icon: 'check', title: '学习状态', description: '用你习惯的文字，区分待阅读和已经学过的内容。' },
+  { id: 'props', label: '笔记属性', icon: 'edit', title: '笔记属性', description: '选择随正文一起保存的信息，方便日后查找。' },
+  { id: 'theme', label: '外观', icon: 'sun', title: '外观', description: '选择适合你的阅读与剪藏环境。' },
+] as const;
 
 type FieldKey = keyof Settings['frontmatterFields'];
 
@@ -69,13 +80,17 @@ interface NodeCrumb {
 }
 
 export function Options() {
+  const [loadState, setLoadState] = useState<'loading'|'ready'|'error'>('loading');
+  const [saveBusy, setSaveBusy] = useState(false);
   const [s, setS] = useState<Settings>(DEFAULT_SETTINGS);
   const [savedMsg, setSavedMsg] = useState('');
-  const [testMsg, setTestMsg] = useState(''); // 测试连接结果文案
+  const [savedOk, setSavedOk] = useState(false);
+  const [testMsg, setTestMsg] = useState('');
+  const [testOk, setTestOk] = useState(false); // 测试连接结果文案
   const [testId, setTestId] = useState(''); // 该结果属于哪张卡片
   const [testingId, setTestingId] = useState(''); // 正在测试的卡片 id
   const [authingId, setAuthingId] = useState('');
-  const [authMsg, setAuthMsg] = useState<{ id: string; msg: string }>({ id: '', msg: '' });
+  const [authMsg, setAuthMsg] = useState<{ id: string; msg: string; ok: boolean }>({ id: '', msg: '', ok: false });
   // 飞书 picker：按卡片 id 暂存知识库列表、当前层级节点、下钻路径、加载态/报错
   const [fzSpaces, setFzSpaces] = useState<Record<string, FeishuSpace[]>>({});
   const [fzNodes, setFzNodes] = useState<Record<string, FeishuNode[]>>({});
@@ -85,17 +100,39 @@ export function Options() {
   const [fzLink, setFzLink] = useState<Record<string, string>>({}); // 粘贴的知识库/页面链接
   // 设置页分区：默认落在「保存目标」（飞书/Obsidian 配置都在这），避免一路下拉
   const [tab, setTab] = useState<'vaults' | 'archive' | 'status' | 'props' | 'theme'>('vaults');
-  // 仓库手风琴：当前展开编辑的仓库 id（折叠时只占一行，避免多仓库上下太长）
+  // 当前选中编辑的保存目标
   const [openVault, setOpenVault] = useState('');
+  const targetListRef = useRef<HTMLDivElement>(null);
+  const targetBodyRef = useRef<HTMLDivElement>(null);
+  const newTargetRef = useRef('');
+  const selectedId = s.vaultProfiles.some(p => p.id === openVault) ? openVault : s.vaultProfiles[0]?.id;
+
+  useLayoutEffect(() => {
+    if (loadState !== 'ready' || tab !== 'vaults') return;
+    const list = targetListRef.current;
+    const row = list?.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (list && row) {
+      const bounds = list.getBoundingClientRect();
+      const item = row.getBoundingClientRect();
+      if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom + 4;
+      else if (item.top < bounds.top) list.scrollTop -= bounds.top - item.top + 4;
+    }
+    if (targetBodyRef.current) targetBodyRef.current.scrollTop = 0;
+    if (newTargetRef.current === selectedId) {
+      document.getElementById('target-name')?.focus({ preventScroll: true });
+      newTargetRef.current = '';
+    }
+  }, [selectedId, tab, loadState]);
 
   useEffect(() => {
     loadSettings().then((v) => {
       setS(v);
+      setLoadState('ready');
       setOpenVault(v.activeProfileId); // 默认展开当前生效的仓库
       v.vaultProfiles
         .filter((p) => p.saveMethod === 'feishu' && p.feishuUserAccessToken && p.feishuSpaceId)
         .forEach((p) => loadSpaces(p).catch(() => {}));
-    });
+    }).catch(() => { setLoadState('error'); });
   }, []);
 
   // 应用主题到设置页本身（弹窗在 App.tsx 应用）
@@ -104,11 +141,13 @@ export function Options() {
   }, [s.theme]);
 
   function update<K extends keyof Settings>(key: K, value: Settings[K]) {
+    setSavedMsg('');
     setS((prev) => ({ ...prev, [key]: value }));
   }
 
   // 仓库档为单一数据源：每张卡片直接编辑对应档
   function updateProfile(id: string, patch: Partial<VaultProfile>) {
+    setSavedMsg('');
     setS((prev) => ({
       ...prev,
       vaultProfiles: prev.vaultProfiles.map((p) => (p.id === id ? { ...p, ...patch } : p)),
@@ -139,11 +178,14 @@ export function Options() {
   }
 
   function setActiveProfile(id: string) {
+    setSavedMsg('');
     setS((prev) => ({ ...prev, activeProfileId: id }));
   }
 
   function addProfile() {
     const id = newProfileId();
+    newTargetRef.current = id;
+    setSavedMsg('');
     setS((prev) => {
       const np: VaultProfile = {
         id,
@@ -153,12 +195,13 @@ export function Options() {
         restApiKey: '',
         defaultFolder: DEFAULT_SETTINGS.defaultFolder,
       };
-      return { ...prev, vaultProfiles: [...prev.vaultProfiles, np], activeProfileId: id };
+      return { ...prev, vaultProfiles: [...prev.vaultProfiles, np] };
     });
     setOpenVault(id); // 新建后自动展开编辑
   }
 
   function removeProfile(id: string) {
+    setSavedMsg('');
     setS((prev) => {
       if (prev.vaultProfiles.length <= 1) return prev;
       const remaining = prev.vaultProfiles.filter((p) => p.id !== id);
@@ -174,16 +217,20 @@ export function Options() {
     setTestId(p.id);
     setTestingId(p.id);
     setTestMsg('');
-    const r = p.saveMethod === 'feishu'
-      ? await testFeishu(feishuCfgFor(p))
-      : await testRest({ baseUrl: p.restBaseUrl, apiKey: p.restApiKey });
-    setTestMsg(r.msg);
-    setTestingId('');
+    setTestOk(false);
+    try {
+      const r = p.saveMethod === 'feishu'
+        ? await testFeishu(feishuCfgFor(p))
+        : await testRest({ baseUrl: p.restBaseUrl, apiKey: p.restApiKey });
+      setTestMsg(r.msg);
+      setTestOk(r.ok);
+    } catch (error) { setTestMsg(error instanceof Error ? error.message : '连接失败，请检查设置后重试'); }
+    finally { setTestingId(''); }
   }
 
   async function authFeishuProfile(p: VaultProfile) {
     setAuthingId(p.id);
-    setAuthMsg({ id: p.id, msg: '' });
+    setAuthMsg({ id: p.id, msg: '', ok: false });
     try {
       const tokens = await authorizeFeishuUser(feishuCfgFor(p));
       await updateProfileAndSave(p.id, {
@@ -191,9 +238,9 @@ export function Options() {
         feishuUserRefreshToken: tokens.refreshToken,
         feishuUserTokenExpireAt: tokens.expireAt,
       });
-      setAuthMsg({ id: p.id, msg: '飞书用户授权成功 ✓' });
+      setAuthMsg({ id: p.id, msg: '飞书用户授权成功 ✓', ok: true });
     } catch (e) {
-      setAuthMsg({ id: p.id, msg: e instanceof Error ? e.message : String(e) });
+      setAuthMsg({ id: p.id, msg: e instanceof Error ? e.message : String(e), ok: false });
     } finally {
       setAuthingId('');
     }
@@ -285,6 +332,7 @@ export function Options() {
   // 把某节点设为「目标位置」（新文档建在它下面）
   async function chooseTarget(p: VaultProfile, token: string, title: string) {
     await updateProfileAndSave(p.id, { feishuParentToken: token, feishuParentTitle: title });
+    setSavedOk(true);
     setSavedMsg('飞书保存目录已更新 ✓');
     setTimeout(() => setSavedMsg(''), 1600);
   }
@@ -349,6 +397,7 @@ export function Options() {
   }
 
   function toggleField(key: FieldKey) {
+    setSavedMsg('');
     setS((prev) => ({
       ...prev,
       frontmatterFields: {
@@ -375,6 +424,7 @@ export function Options() {
 
   // 自定义字段增删改
   function setCustomField(i: number, patch: Partial<{ key: string; value: string }>) {
+    setSavedMsg('');
     setS((prev) => {
       const next = [...prev.customFields];
       next[i] = { ...next[i], ...patch };
@@ -382,74 +432,55 @@ export function Options() {
     });
   }
   function addCustomField() {
+    setSavedMsg('');
     setS((prev) => ({ ...prev, customFields: [...prev.customFields, { key: '', value: '' }] }));
   }
   function removeCustomField(i: number) {
+    setSavedMsg('');
     setS((prev) => ({ ...prev, customFields: prev.customFields.filter((_, j) => j !== i) }));
   }
 
   async function handleSave() {
-    await saveSettings(s);
-    setSavedMsg(T.settingsSaved);
-    setTimeout(() => setSavedMsg(''), 1800);
+    if (saveBusy) return;
+    setSaveBusy(true);
+    try { await saveSettings(s); setSavedOk(true); setSavedMsg(T.settingsSaved); }
+    catch { setSavedOk(false); setSavedMsg('设置未保存成功，请重试'); }
+    finally { setSaveBusy(false); }
   }
+
+  if (loadState !== 'ready') return <div className="zc-load-state"><h1>兆基 Clipper 设置</h1><p role={loadState === 'error' ? 'alert' : 'status'}>{loadState === 'error' ? '未能读取设置，请重试。' : '正在读取设置'}</p>{loadState === 'error' && <button className="zc-btn" onClick={() => window.location.reload()}>重新读取</button>}</div>;
+
+  const section = SECTIONS.find(item => item.id === tab)!;
 
   return (
     <div className="zc-opt">
-      <header className="zc-opt-head">
-        <img className="zc-opt-logo" src="/logo.png" alt="" />
-        <h1>{T.settingsTitle}</h1>
-      </header>
-
-      <div className="zc-opt-body">
-        <nav className="zc-opt-nav">
-          {([
-            ['vaults', '保存目标'],
-            ['archive', '归档命名'],
-            ['status', '学习状态'],
-            ['props', '属性字段'],
-            ['theme', '主题'],
-          ] as const).map(([key, label]) => (
-            <button
-              key={key}
-              className={'zc-nav-item' + (tab === key ? ' on' : '')}
-              onClick={() => setTab(key)}
-            >
-              {label}
-            </button>
-          ))}
+      <aside className="zc-sidebar">
+        <header className="zc-opt-head"><img className="zc-opt-logo" src="/logo.png" alt=""/><div><strong>兆基 Clipper</strong><span>设置</span></div></header>
+        <nav className="zc-opt-nav" aria-label="设置分类">
+          {SECTIONS.map(item => <button key={item.id} className={'zc-nav-item' + (tab === item.id ? ' on' : '')} aria-current={tab === item.id ? 'page' : undefined} onClick={() => setTab(item.id)}><Icon name={item.icon} size={17}/>{item.label}</button>)}
         </nav>
-
-        <div className="zc-opt-main">
+        <div className="zc-sidebar-footer">兆基 Clipper <span>4.2.1</span></div>
+      </aside>
+      <main className="zc-opt-main">
+        <header className="zc-page-head"><div><h1>{section.title}</h1><p>{section.description}</p></div><div className="zc-save-action">{savedMsg && <span className={savedOk ? 'zc-ok' : 'zc-err'} role="status">{savedMsg}</span>}<button className="zc-btn zc-save-button" onClick={handleSave} disabled={saveBusy}>{saveBusy ? '正在保存' : '保存设置'}</button></div></header>
+        <div className="zc-page-content">
           {tab === 'theme' && (
-            <div className="zc-group">
-              <div className="zc-group-title">{T.settingsTheme}</div>
-              <div className="zc-radios">
-                {([
-                  ['auto', T.themeAuto],
-                  ['light', T.themeLight],
-                  ['dark', T.themeDark],
-                ] as const).map(([val, label]) => (
-                  <label className="zc-check" key={val}>
-                    <input
-                      type="radio"
-                      name="theme"
-                      checked={s.theme === val}
-                      onChange={() => update('theme', val)}
-                    />
-                    {label}
-                  </label>
-                ))}
-              </div>
-            </div>
+            <section className="zc-group">
+              <div className="zc-group-title">界面主题</div>
+              <div className="zc-theme-options">{([
+                ['auto', '跟随系统', '随设备自动切换'],
+                ['light', '浅色', '明亮、清晰的阅读空间'],
+                ['dark', '深色', '适合夜间与暗光环境'],
+              ] as const).map(([value, label, description]) => <label key={value} className={'zc-theme-choice' + (s.theme === value ? ' selected' : '')}><div className={'zc-theme-preview ' + value} aria-hidden="true"><div><i/><i/><i/><i/></div></div><span className="zc-theme-caption"><span>{label}</span><input type="radio" name="theme" value={value} checked={s.theme === value} onChange={() => update('theme', value)}/></span><small>{description}</small></label>)}</div>
+            </section>
           )}
 
           {tab === 'archive' && (
             <div className="zc-group">
-        <div className="zc-group-title">{T.settingsGroupArchive}</div>
-        <p className="zc-hint">{T.settingsArchiveFolderMoved}</p>
+        <div className="zc-group-title">文件与图片</div>
+        <p className="zc-hint">以下规则用于所有保存目标。每个目标的默认文件夹，在“保存目标”中分别设置。</p>
 
-        <label className="zc-check">
+        <label className="zc-check zc-toggle-row">
           <input
             type="checkbox"
             checked={s.folderPerClip}
@@ -459,19 +490,21 @@ export function Options() {
         </label>
         {s.folderPerClip ? (
           <>
-            <label className="zc-l">{T.settingsFolderTpl}</label>
+            <label className="zc-l" htmlFor="folder-template">文件夹命名规则</label>
             <input
               className="zc-i"
+              id="folder-template"
               value={s.folderNameTemplate}
               onChange={(e) => update('folderNameTemplate', e.target.value)}
             />
-            <p className="zc-hint">{T.settingsFolderTplHint}</p>
+            <p className="zc-hint">{T.settingsFolderTplHint}</p><div className="zc-example"><span>文件夹预览</span><code>{renderFolderName(s.folderNameTemplate, { date: todayCompact(), channel: '网页', title: '一篇好内容' })}</code></div>
           </>
         ) : (
           <>
-            <label className="zc-l">{T.settingsAttachFolder}</label>
+            <label className="zc-l" htmlFor="attachments-folder">图片保存文件夹</label>
             <input
               className="zc-i"
+              id="attachments-folder"
               value={s.attachmentsFolder}
               onChange={(e) => update('attachmentsFolder', e.target.value)}
             />
@@ -479,51 +512,54 @@ export function Options() {
           </>
         )}
 
-        <label className="zc-l zc-mt">{T.settingsFilename}</label>
+        <label className="zc-l zc-mt" htmlFor="filename-template">文件命名规则</label>
         <input
           className="zc-i"
+          id="filename-template"
           value={s.filenameTemplate}
           onChange={(e) => update('filenameTemplate', e.target.value)}
         />
-        <p className="zc-hint">{T.settingsFilenameHint}</p>
+        <p className="zc-hint">{T.settingsFilenameHint}</p><div className="zc-example"><span>文件名预览</span><code>{renderFilename(s.filenameTemplate, { title: '一篇好内容', date: todayCompact() })}.md</code></div>
             </div>
           )}
 
           {tab === 'status' && (
             <div className="zc-group">
-        <div className="zc-group-title">{T.settingsAutoTags}</div>
+        <div className="zc-group-title">状态文字</div>
         <div className="zc-two-cols">
           <div>
-            <label className="zc-l">{T.settingsUnreadTag}</label>
+            <label className="zc-l" htmlFor="unreadTag">未学习显示为</label>
             <input
               className="zc-i"
+              id="unreadTag"
               value={s.unreadTag}
               onChange={(e) => update('unreadTag', e.target.value)}
             />
           </div>
           <div>
-            <label className="zc-l">{T.settingsLearnedTag}</label>
+            <label className="zc-l" htmlFor="learnedTag">已学习显示为</label>
             <input
               className="zc-i"
+              id="learnedTag"
               value={s.learnedTag}
               onChange={(e) => update('learnedTag', e.target.value)}
             />
           </div>
         </div>
-        <p className="zc-hint">{T.settingsReadingTagHint}</p>
+        <p className="zc-hint">剪藏时可在这两种状态间切换，文字会随笔记一起保存。</p>
             </div>
           )}
 
           {tab === 'props' && (
             <div className="zc-group">
-        <div className="zc-group-title">{T.settingsGroupProps}</div>
-        <label className="zc-check">
+        <div className="zc-group-title">随笔记保存的属性</div>
+        <label className="zc-check zc-toggle-row">
           <input
             type="checkbox"
             checked={s.includeFrontmatter}
             onChange={(e) => update('includeFrontmatter', e.target.checked)}
           />
-          {T.settingsFrontmatter}
+          附带笔记属性
         </label>
         {s.includeFrontmatter && (
           <>
@@ -538,29 +574,30 @@ export function Options() {
                     checked={s.frontmatterFields[key]}
                     onChange={() => toggleField(key)}
                   />
-                  {T.fieldNames[key]}
+                  {{ source: '来源链接', author: '作者', published: '发布日期', modified: '修改日期', description: '描述', clipped: '剪藏日期', tags: '标签' }[key]}
                 </label>
               ))}
             </div>
 
             <label className="zc-l zc-mt">{T.settingsCustomFields}</label>
+            {!s.customFields.length && <p className="zc-empty-fields">还没有自定义属性，可按需添加。</p>}
             {s.customFields.map((cf, i) => (
               <div className="zc-cf-row" key={i}>
                 <input
                   className="zc-i zc-cf-key"
-                  placeholder={T.cfKey}
+                  placeholder="属性名" aria-label="属性名"
                   value={cf.key}
                   onChange={(e) => setCustomField(i, { key: e.target.value })}
                 />
                 <input
                   className="zc-i zc-cf-val"
-                  placeholder={T.cfValue}
+                  placeholder="固定值" aria-label="固定值"
                   value={cf.value}
                   onChange={(e) => setCustomField(i, { value: e.target.value })}
                 />
                 <button
                   className="zc-cf-del"
-                  title="删除"
+                  title="删除" aria-label={`删除第 ${i + 1} 项属性`}
                   onClick={() => removeCustomField(i)}
                 >
                   ✕
@@ -570,66 +607,56 @@ export function Options() {
             <button className="zc-cf-add" onClick={addCustomField}>
               {T.cfAdd}
             </button>
-            <p className="zc-hint">{T.settingsCustomFieldsHint}</p>
+            <p className="zc-hint">为每篇笔记加入固定信息，例如“类型：文章”“状态：未读”。</p>
           </>
         )}
             </div>
           )}
 
           {tab === 'vaults' && (
-            <div className="zc-group">
-        <div className="zc-group-title">{T.settingsGroupVaults}</div>
-        <p className="zc-hint">{T.settingsVaultsHint}</p>
+            <div className="zc-target-layout">
+              <aside className="zc-target-sidebar" aria-label="保存目标">
+                <div className="zc-target-sidebar-inner">
+                <div className="zc-target-list-label">我的目标 <span>{s.vaultProfiles.length}</span></div>
+                <div className="zc-target-list" ref={targetListRef} role="region" aria-label="知识库列表" tabIndex={0}>{s.vaultProfiles.map(p => <button key={p.id} className={'zc-target-item' + (p.id === selectedId ? ' selected' : '')} aria-pressed={p.id === selectedId} onClick={() => setOpenVault(p.id)} title={p.vaultName || p.feishuSpaceName || '未命名目标'}><span className={'zc-target-icon ' + p.saveMethod}><ServiceLogo service={p.saveMethod === 'feishu' ? 'feishu' : 'obsidian'} size={21}/></span><span className="zc-target-item-copy"><strong>{p.vaultName || p.feishuSpaceName || '未命名目标'}</strong><small>{methodLabel(p.saveMethod)}{p.id === s.activeProfileId ? ' · 默认' : ''}</small></span></button>)}</div>
+                <button className="zc-add-target" onClick={addProfile}><span>＋</span>添加保存目标</button>
+                </div>
+              </aside>
+              <section className="zc-target-editor" aria-label="目标详情">
         {s.vaultProfiles.map((p) => {
+          if (p.id !== selectedId) return null;
           const pRest = p.saveMethod === 'rest';
           const pFeishu = p.saveMethod === 'feishu';
           const active = p.id === s.activeProfileId;
-          const open = openVault === p.id;
-          const dispName =
-            (p.saveMethod === 'feishu' ? p.feishuSpaceName || p.vaultName : p.vaultName) ||
-            T.profileVaultPlaceholder;
           return (
             <div
-              className={'zc-vault-card' + (active ? ' on' : '') + (open ? ' open' : '')}
+              className="zc-vault-card"
               key={p.id}
             >
-              <button
-                type="button"
-                className="zc-vault-summary"
-                onClick={() => setOpenVault(open ? '' : p.id)}
-                title={open ? '点击收起' : '点击展开'}
-              >
-                <span className="zc-vault-sumname">{dispName}</span>
-                <span className={'zc-method-chip zc-method-' + p.saveMethod}>
-                  {methodLabel(p.saveMethod)}
-                </span>
-                {active && <span className="zc-active-badge">{T.profileActive}</span>}
-                <span className="zc-vault-toggle">
-                  {open ? '收起' : '展开'}
-                  <span className="zc-vault-caret">▾</span>
-                </span>
-              </button>
-              {open && (
-              <div className="zc-vault-body">
-              <label className="zc-l">{T.profileNameLabel}</label>
+              <div className="zc-editor-head"><h2>目标详情</h2><span className="service-brand"><ServiceLogo service={pFeishu ? 'feishu' : 'obsidian'} size={14}/>{pFeishu ? '飞书' : 'Obsidian'}</span></div>
+              <div className="zc-vault-body" ref={targetBodyRef}>
+              <label className="zc-l" htmlFor="target-name">{pFeishu ? '目标名称' : '仓库名称'}</label>
               <input
                 className="zc-i"
+                id="target-name"
                 value={p.vaultName}
-                placeholder={T.profileVaultPlaceholder}
+                placeholder={pFeishu ? '如 工作资料' : T.profileVaultPlaceholder}
                 onChange={(e) => updateProfile(p.id, { vaultName: e.target.value })}
               />
 
+              {!pFeishu && <p className="zc-hint">与 Obsidian 中显示的仓库名称一致。</p>}
               <label className="zc-l zc-mt">{T.settingsSaveMethod}</label>
               <div className="zc-method-cards">
                 {([
-                  ['uri', T.methodUriTitle, T.methodUriDesc],
-                  ['rest', T.methodRestTitle, T.methodRestDesc],
-                  ['feishu', T.methodFeishuTitle, T.methodFeishuDesc],
+                  ['uri', '链接保存', '简单配置'],
+                  ['rest', '本机保存', '支持离线图片'],
+                  ['feishu', '飞书知识库', '保存为云文档'],
                 ] as const).map(([m, mt, md]) => (
                   <button
                     type="button"
                     key={m}
                     className={'zc-mcard' + (p.saveMethod === m ? ' on' : '')}
+                    aria-pressed={p.saveMethod === m}
                     onClick={() =>
                       updateProfile(
                         p.id,
@@ -649,15 +676,17 @@ export function Options() {
               </div>
               {pRest && (
                 <>
-                  <label className="zc-l">{T.settingsRestUrl}</label>
+                  <p className="zc-method-note">通过 Obsidian 的 Local REST API 插件连接，可保存长文与图片。</p><label className="zc-l" htmlFor="rest-url">连接地址</label>
                   <input
                     className="zc-i"
+                    id="rest-url"
                     value={p.restBaseUrl}
                     onChange={(e) => updateProfile(p.id, { restBaseUrl: e.target.value })}
                   />
-                  <label className="zc-l">{T.settingsRestKey}</label>
+                  <label className="zc-l" htmlFor="rest-key">连接密钥 <span className="zc-label-detail">API Key</span></label>
                   <input
                     className="zc-i"
+                    id="rest-key"
                     type="password"
                     value={p.restApiKey}
                     onChange={(e) => updateProfile(p.id, { restApiKey: e.target.value })}
@@ -668,9 +697,9 @@ export function Options() {
                       onClick={() => testProfile(p)}
                       disabled={testingId === p.id}
                     >
-                      {testingId === p.id ? '…' : T.settingsRestTest}
+                      {testingId === p.id ? '正在测试' : T.settingsRestTest}
                     </button>
-                    {testId === p.id && testMsg && <span className="zc-ok">{testMsg}</span>}
+                    {testId === p.id && testMsg && <span className={testOk ? 'zc-ok' : 'zc-err'} role="status">{testMsg}</span>}
                   </div>
                   <p className="zc-hint">{T.settingsRestKeyHint}</p>
                 </>
@@ -680,6 +709,30 @@ export function Options() {
                 <>
                   <div className="zc-feishu-steps">
                     <section className="zc-feishu-step">
+                      <div className="zc-step-head"><div><div className="zc-step-title">应用连接</div></div></div>
+                      <div className="zc-row2">
+                        <div>
+                          <label className="zc-l" htmlFor="feishu-app-id">{T.settingsFeishuAppId}</label>
+                          <input
+                            className="zc-i"
+                            id="feishu-app-id"
+                            value={p.feishuAppId || ''}
+                            placeholder="cli_xxxxxxxx"
+                            onChange={(e) => updateProfile(p.id, { feishuAppId: e.target.value })}
+                          />
+                        </div>
+                        <div>
+                          <label className="zc-l" htmlFor="feishu-app-secret">{T.settingsFeishuAppSecret}</label>
+                          <input
+                            className="zc-i"
+                            type="password"
+                            id="feishu-app-secret"
+                            value={p.feishuAppSecret || ''}
+                            onChange={(e) => updateProfile(p.id, { feishuAppSecret: e.target.value })}
+                          />
+                        </div>
+                      </div>
+                      <details className="zc-advanced zc-setup-guide"><summary>首次连接？查看飞书应用配置说明</summary><div className="zc-guide-body">
                       <div className="zc-step-head">
                         <span className="zc-step-no">1</span>
                         <div>
@@ -711,32 +764,13 @@ export function Options() {
                       <p className="zc-hint">{T.settingsFeishuPermissionSearchHint}</p>
                       <label className="zc-l zc-mt">{T.settingsFeishuRedirectUri}</label>
                       <div className="zc-link-row">
-                        <input className="zc-i" value={feishuRedirectUri()} readOnly />
+                        <input className="zc-i" aria-label="OAuth 重定向 URL" value={feishuRedirectUri()} readOnly />
                         <button className="zc-btn zc-btn-ghost" onClick={() => copyText(feishuRedirectUri())}>
                           复制
                         </button>
                       </div>
                       <p className="zc-hint">{T.settingsFeishuRedirectHint}</p>
-                      <div className="zc-row2">
-                        <div>
-                          <label className="zc-l">{T.settingsFeishuAppId}</label>
-                          <input
-                            className="zc-i"
-                            value={p.feishuAppId || ''}
-                            placeholder="cli_xxxxxxxx"
-                            onChange={(e) => updateProfile(p.id, { feishuAppId: e.target.value })}
-                          />
-                        </div>
-                        <div>
-                          <label className="zc-l">{T.settingsFeishuAppSecret}</label>
-                          <input
-                            className="zc-i"
-                            type="password"
-                            value={p.feishuAppSecret || ''}
-                            onChange={(e) => updateProfile(p.id, { feishuAppSecret: e.target.value })}
-                          />
-                        </div>
-                      </div>
+                      </div></details>
                       <details className="zc-advanced">
                         <summary>高级设置：数据中心</summary>
                         <div className="zc-seg">
@@ -772,12 +806,14 @@ export function Options() {
                           onClick={() => authFeishuProfile(p)}
                           disabled={authingId === p.id}
                         >
-                          {authingId === p.id ? '…' : T.settingsFeishuOAuth}
+                          {authingId === p.id ? '正在授权' : T.settingsFeishuOAuth}
                         </button>
-                        <span className={p.feishuUserAccessToken ? 'zc-ok' : 'zc-muted-inline'}>
+                        <button className="zc-btn zc-btn-ghost" onClick={() => testProfile(p)} disabled={testingId === p.id}>{testingId === p.id ? '正在测试' : '测试连接'}</button>
+                        {testId === p.id && testMsg && <span className={testOk ? 'zc-ok' : 'zc-err'} role="status">{testMsg}</span>}
+                        <span className={!p.feishuUserAccessToken ? 'zc-muted-inline' : (p.feishuUserTokenExpireAt || 0) <= Date.now() + 60_000 ? 'zc-err' : 'zc-ok'}>
                           {feishuAuthStatus(p)}
                         </span>
-                        {authMsg.id === p.id && authMsg.msg && <span className="zc-ok">{authMsg.msg}</span>}
+                        {authMsg.id === p.id && authMsg.msg && <span className={authMsg.ok ? 'zc-ok' : 'zc-err'} role="status">{authMsg.msg}</span>}
                       </div>
                     </section>
 
@@ -804,6 +840,7 @@ export function Options() {
                         {(fzSpaces[p.id]?.length ?? 0) > 0 && (
                           <select
                             className="zc-i"
+                            aria-label="选择飞书知识库"
                             value={p.feishuSpaceId || ''}
                             onChange={(e) => {
                               const sp = fzSpaces[p.id].find((x) => x.spaceId === e.target.value);
@@ -880,13 +917,14 @@ export function Options() {
 
                       <details className="zc-advanced">
                         <summary>备用：用飞书链接定位保存位置</summary>
-                        <label className="zc-l">飞书知识库或页面链接</label>
+                        <label className="zc-l" htmlFor="feishu-location-link">飞书知识库或页面链接</label>
                         <p className="zc-hint">
                           粘知识库首页：新文档保存到这个仓库的目录第一层；粘知识库内某一页：新文档保存到那一页下面。
                         </p>
                         <div className="zc-link-row">
                           <input
                             className="zc-i"
+                            id="feishu-location-link"
                             placeholder="https://xxx.feishu.cn/wiki/…"
                             value={fzLink[p.id] || ''}
                             onChange={(e) => setFzLink((m) => ({ ...m, [p.id]: e.target.value }))}
@@ -916,20 +954,21 @@ export function Options() {
               )}
               {!pFeishu && (
                 <>
-                  <label className="zc-l zc-mt">{T.settingsFolder}</label>
+                  <label className="zc-l zc-mt" htmlFor="default-folder">默认保存文件夹</label>
                   <input
                     className="zc-i"
+                    id="default-folder"
                     value={p.defaultFolder}
                     placeholder="如 剪藏/"
                     onChange={(e) => updateProfile(p.id, { defaultFolder: e.target.value })}
                   />
-                  <p className="zc-hint">{T.settingsFolderHint}</p>
+                  <p className="zc-hint">留空时保存到仓库根目录。</p>
                 </>
               )}
               <div className="zc-vault-foot">
                 {!active && (
                   <button className="zc-btn zc-btn-ghost" onClick={() => setActiveProfile(p.id)}>
-                    {T.profileSetActiveFull}
+                    设为默认目标
                   </button>
                 )}
                 <button
@@ -937,29 +976,18 @@ export function Options() {
                   disabled={s.vaultProfiles.length <= 1}
                   onClick={() => removeProfile(p.id)}
                 >
-                  {T.profileDelete}
+                  删除此目标
                 </button>
               </div>
               </div>
-              )}
             </div>
           );
         })}
-        <button className="zc-cf-add" onClick={addProfile}>
-          {T.profileAdd}
-        </button>
-        <p className="zc-hint">{T.settingsVaultNameHint}</p>
+              </section>
             </div>
           )}
         </div>
-      </div>
-
-      <div className="zc-sticky-save">
-        <button className="zc-btn" onClick={handleSave}>
-          {T.settingsSave}
-        </button>
-        {savedMsg && <span className="zc-ok">{savedMsg}</span>}
-      </div>
+      </main>
     </div>
   );
 }

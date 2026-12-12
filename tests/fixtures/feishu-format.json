@@ -1,0 +1,12 @@
+{
+  "title": "飞书排版对照",
+  "author": "虚构作者",
+  "published": "2026-10-20",
+  "modified": "2026-10-21",
+  "description": "离线格式保护样本",
+  "clipped": "2026-10-21",
+  "source": "https://example.feishu.cn/docx/fixture",
+  "learningStatus": "未学习",
+  "tags": [],
+  "body": "# 一级标题\n\n## 居中副标题\n\n- 第一级\n    - 第二级\n\n> [!note]\n> ==重点提示==\n\n<table style=\"width:100%;table-layout:fixed\"><colgroup><col style=\"width:70%\"><col style=\"width:30%\"></colgroup><tr><th>宽列</th><th>窄列</th></tr><tr><td>完整表格内容</td><td>12</td></tr></table>\n\n![图一|341](https://example.feishu.cn/image-a.png) ![图二|341](https://example.feishu.cn/image-b.png)\n\n*第一张图注* *第二张图注*\n\n![公开图](https://example.com/public.png)\n\n![飞书画板](blob:https://example.feishu.cn/board-fixture)\n\n```python\n# 起始行\nfor item in items:\n    print(item)\n# 末尾行\n```\n\n[原文链接](https://example.feishu.cn/docx/fixture)\n"
+}
